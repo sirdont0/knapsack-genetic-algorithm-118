@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import itertools
 import json
 import platform
@@ -21,16 +20,31 @@ from .model import KnapsackInstance, is_feasible, relative_gap, solve_dp
 CLASSES = ("uncorrelated", "weakly", "strongly")
 METHODS = ("one_point", "uniform")
 ORDERS = ("original", "density", "shuffle_1", "shuffle_2")
+FOLLOWUP_ORDERS = ("density", "reverse_density", "alternating_density", "shuffle_1")
 
 
-def item_orders(instance: KnapsackInstance, seed: int) -> dict[str, KnapsackInstance]:
+def item_orders(instance: KnapsackInstance, seed: int, *,
+                followup: bool = False) -> dict[str, KnapsackInstance]:
     rng = random.Random(seed)
-    orders = {
-        "original": instance.items,
-        "density": tuple(sorted(instance.items, key=lambda item: Fraction(item.value, item.weight))),
-    }
-    for label in ORDERS[2:]:
-        orders[label] = tuple(rng.sample(instance.items, instance.n))
+    ordered = tuple(sorted(instance.items, key=lambda item: Fraction(item.value, item.weight)))
+    if followup:
+        midpoint = (instance.n + 1) // 2
+        low, high = ordered[:midpoint], ordered[midpoint:][::-1]
+        alternating = tuple(item for pair in itertools.zip_longest(low, high)
+                            for item in pair if item is not None)
+        orders = {
+            "density": ordered,
+            "reverse_density": ordered[::-1],
+            "alternating_density": alternating,
+            "shuffle_1": tuple(rng.sample(instance.items, instance.n)),
+        }
+    else:
+        orders = {
+            "original": instance.items,
+            "density": ordered,
+            "shuffle_1": tuple(rng.sample(instance.items, instance.n)),
+            "shuffle_2": tuple(rng.sample(instance.items, instance.n)),
+        }
     return {label: replace(instance, items=items) for label, items in orders.items()}
 
 
@@ -53,12 +67,13 @@ def interval(values: list[float]) -> list[float]:
     return [samples[125], samples[4874]]
 
 
-def summarize(rows: list[dict]) -> dict:
+def summarize(rows: list[dict], *, followup: bool = False) -> dict:
     paired = paired_effects(rows)
     summary = {}
     by_input = {order: {key: st.mean(ds) for key, ds in groups.items()}
                 for order, groups in paired.items()}
-    for order in (*ORDERS, "shuffled"):
+    labels_to_report = FOLLOWUP_ORDERS if followup else (*ORDERS, "shuffled")
+    for order in labels_to_report:
         labels = ORDERS[2:] if order == "shuffled" else (order,)
         input_means = [st.mean(by_input[label][key] for label in labels)
                        for key in by_input[labels[0]]]
@@ -79,28 +94,48 @@ def summarize(rows: list[dict]) -> dict:
                 sum(d > 0 for d in deltas), sum(d == 0 for d in deltas), sum(d < 0 for d in deltas)
             ],
         }
-    interaction = [by_input["density"][key] - st.mean(by_input[label][key] for label in ORDERS[2:])
+    shuffle_labels = ("shuffle_1",) if followup else ORDERS[2:]
+    interaction = [by_input["density"][key] - st.mean(by_input[label][key] for label in shuffle_labels)
                    for key in by_input["density"]]
     summary["density_minus_shuffled"] = {
         "advantage_pp": st.mean(interaction),
         "interval_pp": interval(interaction),
     }
+    if followup:
+        summary["layout_contrasts"] = layout_contrasts(rows)
     return summary
 
 
+def layout_contrasts(rows: list[dict]) -> dict:
+    gaps = {}
+    for row in rows:
+        key = row["order"], row["crossover"], row["instance"]
+        gaps.setdefault(key, []).append(row["gap_pct"])
+    inputs = sorted({row["instance"] for row in rows})
+    contrasts = {}
+    for order in FOLLOWUP_ORDERS[1:]:
+        contrasts[order] = {}
+        for method in METHODS:
+            deltas = [st.mean(gaps[order, method, key]) - st.mean(gaps["density", method, key])
+                      for key in inputs]
+            contrasts[order][method] = {"mean_pp": st.mean(deltas), "interval_pp": interval(deltas)}
+    return contrasts
+
+
 def run(output: Path, *, inputs_per_class: int = 4, repeats: int = 8,
-        population_size: int = 40, evaluations: int = 2000) -> dict:
+        population_size: int = 40, evaluations: int = 2000, followup: bool = False) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     rows = []
+    base_seed = 1185000 if followup else 1184000
     run_order = random.Random(1182026)
     for family_index, family in enumerate(CLASSES):
         for trial in range(inputs_per_class):
-            seed = 1184000 + 100 * family_index + trial
+            seed = base_seed + 100 * family_index + trial
             instance = generate_instance(100, family, max_weight=100,
                                          capacity_ratio=0.25, seed=seed)
             optimum = solve_dp(instance).total_value
-            orders = item_orders(instance, seed + 1000)
-            settings = list(itertools.product(ORDERS, range(repeats), METHODS))
+            orders = item_orders(instance, seed + 1000, followup=followup)
+            settings = list(itertools.product(orders, range(repeats), METHODS))
             run_order.shuffle(settings)
             for order, run_seed, method in settings:
                 inst = orders[order]
@@ -123,17 +158,19 @@ def run(output: Path, *, inputs_per_class: int = 4, repeats: int = 8,
     summary = dict(runs=len(rows), inputs=len(CLASSES) * inputs_per_class, repeats=repeats,
                    evaluations=evaluations, population_size=population_size,
                    platform=platform.platform(), python=platform.python_version(),
-                   results=summarize(rows))
+                   followup=followup, results=summarize(rows, followup=followup))
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("results/item_order"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--followup", action="store_true")
     args = parser.parse_args()
-    result = run(args.output)
-    print(f"{result['runs']} runs on {result['inputs']} instances; results: {args.output}")
+    output = args.output or Path("results/item_order_followup" if args.followup else "results/item_order")
+    result = run(output, followup=args.followup)
+    print(f"{result['runs']} runs on {result['inputs']} instances; results: {output}")
 
 
 if __name__ == "__main__":

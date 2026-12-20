@@ -7,8 +7,10 @@ from fractions import Fraction
 from pathlib import Path
 
 from knapsack_ga.generators import generate_instance
-from knapsack_ga.model import relative_gap, solve_dp
-from knapsack_ga.order_experiment import METHODS, ORDERS, item_orders, paired_effects, run
+from knapsack_ga.model import Item, KnapsackInstance, relative_gap, solve_dp
+from knapsack_ga.order_experiment import (
+    FOLLOWUP_ORDERS, METHODS, ORDERS, item_orders, paired_effects, run,
+)
 
 
 class OrderExperimentTests(unittest.TestCase):
@@ -58,3 +60,40 @@ class OrderExperimentTests(unittest.TestCase):
             self.assertTrue(math.isclose(float(r["gap_pct"]),
                                          relative_gap(int(r["optimum"]), int(r["value"]))))
         self.assertEqual(sum(result["results"]["shuffled"]["uniform_wins_ties_losses"]), 12)
+
+
+    def test_followup_reverses_and_alternates_density_order(self):
+        for size in (4, 5):
+            with self.subTest(size=size):
+                instance = KnapsackInstance(tuple(Item(1, k) for k in range(size, 0, -1)), 3)
+                orders = item_orders(instance, seed=42, followup=True)
+                self.assertEqual(tuple(orders), FOLLOWUP_ORDERS)
+                self.assertEqual(orders["reverse_density"].items, orders["density"].items[::-1])
+                expected = [1, size, 2, size - 1]
+                if size == 5:
+                    expected.append(3)
+                self.assertEqual([item.value for item in orders["alternating_density"].items], expected)
+                for variant in orders.values():
+                    self.assertEqual(Counter(variant.items), Counter(instance.items))
+                    self.assertEqual(solve_dp(variant).total_value, solve_dp(instance).total_value)
+
+    def test_followup_uses_separate_inputs_and_reports_paired_contrasts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            options = dict(inputs_per_class=1, repeats=2, population_size=10, evaluations=30)
+            run(output / "first", **options)
+            result = run(output / "second", followup=True, **options)
+            with (output / "first" / "runs.csv").open() as stream:
+                first_seeds = {int(row["instance_seed"]) for row in csv.DictReader(stream)}
+            with (output / "second" / "runs.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+
+        self.assertEqual(len(rows), 48)
+        self.assertTrue(first_seeds.isdisjoint(int(row["instance_seed"]) for row in rows))
+        self.assertEqual(Counter(row["order"] for row in rows), Counter(dict.fromkeys(FOLLOWUP_ORDERS, 12)))
+        group = result["results"]
+        for order in FOLLOWUP_ORDERS[1:]:
+            for method in METHODS:
+                expected = group[order][method]["mean_gap_pct"] - group["density"][method]["mean_gap_pct"]
+                actual = group["layout_contrasts"][order][method]["mean_pp"]
+                self.assertAlmostEqual(actual, expected)
